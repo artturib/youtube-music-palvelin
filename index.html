@@ -20,6 +20,9 @@
   [hidden] { display: none !important }
   label { display: block; margin: 10px 0 } input[type=checkbox] { width: 18px; height: 18px; vertical-align: middle }
   #mineStatus { color: #aaa }
+  #editStatus { margin-top: 8px; color: #ffc46b }
+  button:disabled { opacity: .5; cursor: default }
+  .row select { flex: 2; min-width: 0; font: inherit; color: inherit; background: #262626; border: 1px solid #555; border-radius: 6px; padding: 10px 8px }
   h2 { font-size: 16px; margin: 20px 0 8px }
   ul { list-style: none; margin: 0; padding: 0 }
   li { display: flex; gap: 6px; padding: 3px 0 }
@@ -69,9 +72,14 @@
     <div class="row">
       <button id="prev">Edellinen</button><button id="toggle">Soita</button><button id="next">Seuraava</button>
     </div>
+    <div id="edit" hidden>
+      <div class="row"><button id="unlist"></button></div>
+      <div class="row"><select id="addTo" aria-label="Soittolista, jolle soiva kappale lisätään"></select><button id="add">Lisää</button></div>
+      <div id="editStatus" role="status"></div>
+    </div>
     <h2>Jono</h2>
-    <ul id="queue"></ul>
     <div class="row"><button id="mix">Sekoita jono</button><button id="clear">Tyhjennä jono</button></div>
+    <ul id="queue"></ul>
   </aside>
 </main>
 <script>
@@ -117,6 +125,7 @@ function drawQueue() {
     $('queue').append(li);
   }
   save();
+  drawEdit();
 }
 function drawResults(list) {
   $('results').replaceChildren(...list.map((t) => row(t,
@@ -150,31 +159,43 @@ function parseLink(text) {
   const id = host === 'youtu.be' ? u.pathname.slice(1) : u.searchParams.get('v') || u.pathname.match(/^\/shorts\/([\w-]+)/)?.[1];
   return { video: /^[\w-]{11}$/.test(id || '') ? id : null, list: u.searchParams.get('list') };
 }
-let token = sessionStorage.token || '', tokenEnds = Number(sessionStorage.tokenEnds) || 0; // unohtuu, kun välilehti suljetaan
+const WRITE = 'https://www.googleapis.com/auth/youtube'; // luku- ja muokkausoikeus
+let token = sessionStorage.scope === WRITE && sessionStorage.token || '', tokenEnds = Number(sessionStorage.tokenEnds) || 0; // unohtuu, kun välilehti suljetaan
 const cache = new Map(); // säästää API-kiintiötä
-async function youtube(resource, params) {
-  const key = localStorage.apiKey;
-  const auth = token && Date.now() < tokenEnds ? token : '';
+const signedIn = () => Boolean(token) && Date.now() < tokenEnds;
+async function youtube(resource, params, { method = 'GET', body } = {}) {
+  const key = localStorage.apiKey, auth = signedIn();
+  const personal = method !== 'GET' || params.mine || lists.some((l) => l.id === params.playlistId);
+  if (personal && !auth) {
+    setupLogin();
+    throw new Error('Kirjautuminen on vanhentunut. Paina Kirjaudu Googlella.');
+  }
   if (!key && !auth) {
     $('settings').open = true;
     throw new Error('Haku vaatii API-avaimen (Asetukset). Kappaleen linkin voi liittää ilmankin.');
   }
+  const headers = {};
+  if (auth) headers.Authorization = 'Bearer ' + token;
+  if (body) headers['Content-Type'] = 'application/json';
+  const query = new URLSearchParams({ ...(method === 'GET' && { part: 'snippet' }), ...(!auth && { key }), ...params });
   let res, data;
   try {
-    res = await fetch(`https://www.googleapis.com/youtube/v3/${resource}?${new URLSearchParams({ part: 'snippet', ...(!auth && { key }), ...params })}`,
-      auth ? { headers: { Authorization: 'Bearer ' + auth } } : {});
-    data = await res.json();
+    res = await fetch(`https://www.googleapis.com/youtube/v3/${resource}?${query}`, { method, headers, ...(body && { body: JSON.stringify(body) }) });
+    const text = await res.text(); // poisto vastaa tyhjällä
+    data = text ? JSON.parse(text) : {};
   } catch { throw new Error('YouTubeen ei saatu yhteyttä.'); }
   if (res.ok) return data;
+  const fail = (msg) => Object.assign(new Error(msg), { status: res.status });
   const reason = data.error?.errors?.[0]?.reason || '';
-  if (res.status === 429 || /quota|rateLimit/i.test(reason)) throw new Error('Päivän hakukiintiö on täynnä.');
+  if (res.status === 429 || /quota|rateLimit/i.test(reason)) throw fail('Päivän käyttökiintiö on täynnä.');
   if (res.status === 401 && auth) {
     token = '';
     delete sessionStorage.token;
-    throw new Error('Kirjautuminen vanheni. Paina Kirjaudu Googlella.');
+    setupLogin();
+    throw fail('Kirjautuminen on vanhentunut. Paina Kirjaudu Googlella.');
   }
-  if (res.status === 404) throw new Error('Soittolistaa ei löytynyt. Onko se yksityinen?');
-  throw new Error('YouTube hylkäsi pyynnön. Tarkista API-avain ja sen rajoitukset.');
+  if (res.status === 404) throw fail('Soittolistaa ei löytynyt. Onko se yksityinen?');
+  throw fail(auth ? `YouTube hylkäsi pyynnön (${reason || res.status}).` : 'YouTube hylkäsi pyynnön. Tarkista API-avain ja sen rajoitukset.');
 }
 // Hakutulosten otsikot tulevat HTML-koodattuina.
 const decode = (t) => new DOMParser().parseFromString(t, 'text/html').documentElement.textContent;
@@ -190,9 +211,9 @@ async function playlist(id) {
   let pageToken;
   do {
     const data = await youtube('playlistItems', { playlistId: id, maxResults: '50', ...(pageToken && { pageToken }) });
-    for (const { snippet: t } of data.items) {
+    for (const { id: item, snippet: t } of data.items) {
       // Kanava puuttuu poistetuilta ja yksityisiltä videoilta.
-      if (t.videoOwnerChannelTitle) out.push({ id: t.resourceId.videoId, title: t.title, artist: t.videoOwnerChannelTitle });
+      if (t.videoOwnerChannelTitle) out.push({ id: t.resourceId.videoId, title: t.title, artist: t.videoOwnerChannelTitle, item, list: id });
     }
     pageToken = data.nextPageToken;
   } while (pageToken && out.length < 1000);
@@ -250,7 +271,7 @@ async function buildIndex() {
       const l = todo.shift();
       try { await listTracks(l.id); } catch (err) {
         failed++;
-        if (!/ei löytynyt/.test(err.message)) stop = err; // esim. vanhentunut kirjautuminen
+        if (err.status !== 404) stop = err; // esim. vanhentunut kirjautuminen
       }
       $('mineStatus').textContent = `Luetaan listoja ${++done}/${lists.length}…`;
     }
@@ -287,6 +308,80 @@ async function drawMine() {
     () => { queue.splice(now + 1, 0, t); play(now + 1); },
     button('+', 'Lisää jonoon ' + t.title, () => { queue.push(t); drawQueue(); }))));
 }
+
+// Soivan kappaleen poistaminen listalta ja lisääminen listalle
+let busy = false;
+const listOf = (t) => t?.item && lists.find((l) => l.id === t.list);
+function drawEdit() {
+  const t = queue[now], from = listOf(t);
+  $('edit').hidden = !lists.length || !t;
+  $('unlist').textContent = from ? `Poista soiva listalta ${from.title}` : 'Soiva ei ole omalta listalta';
+  $('unlist').disabled = busy || !from;
+  $('add').disabled = busy;
+}
+function note(text, undo) {
+  $('editStatus').replaceChildren(text, ...(undo ? [' ', button('Kumoa', '', undo)] : []));
+}
+async function edit(fn) {
+  if (busy) return;
+  busy = true;
+  note('Tallennetaan…');
+  drawEdit();
+  try { await fn(); } catch (err) { note(err.message); }
+  busy = false;
+  index = null; // haku rakentaa hakemiston uudelleen muistissa olevista listoista
+  drawQueue();
+}
+function count(l, n) {
+  if (l.count === undefined) return;
+  l.count += n;
+  l.artist = l.count + ' kappaletta';
+  drawMine();
+}
+// Tykätyt ei ole tavallinen lista: sitä muutetaan tykkäyksellä.
+const rate = (id, rating) => youtube('videos/rate', { id, rating }, { method: 'POST' });
+async function addTo(t, l) {
+  const old = await listTracks(l.id);
+  if (old.some((x) => x.id === t.id)) return null;
+  let item = 'LL-' + t.id;
+  if (l.id === 'LL') await rate(t.id, 'like');
+  else {
+    item = (await youtube('playlistItems', { part: 'snippet' }, { method: 'POST',
+      body: { snippet: { playlistId: l.id, resourceId: { kind: 'youtube#video', videoId: t.id } } } })).id;
+  }
+  const added = { ...t, item, list: l.id };
+  tracks.set(l.id, l.id === 'LL' ? [added, ...old] : [...old, added]);
+  count(l, 1);
+  return added;
+}
+$('add').onclick = () => {
+  const t = queue[now], l = lists.find((x) => x.id === $('addTo').value);
+  if (!t) return;
+  if (!l) return note('Valitse ensin lista.');
+  edit(async () => {
+    note(await addTo(t, l) ? `Lisätty listalle ${l.title}: ${t.title}` : `${t.title} on jo listalla ${l.title}.`);
+    $('addTo').value = '';
+  });
+};
+$('unlist').onclick = () => {
+  const t = queue[now], l = listOf(t);
+  if (!l) return;
+  const item = t.item;
+  edit(async () => {
+    try {
+      if (l.id === 'LL') await rate(t.id, 'none');
+      else await youtube('playlistItems', { id: item }, { method: 'DELETE' });
+    } catch (err) { if (err.status !== 404) throw err; } // oli jo poistettu
+    if (tracks.has(l.id)) tracks.set(l.id, tracks.get(l.id).filter((x) => x.item !== item));
+    for (const x of queue) if (x.item === item) { delete x.item; delete x.list; }
+    count(l, -1);
+    note(`Poistettu listalta ${l.title}: ${t.title}`, () => edit(async () => {
+      const back = await addTo(t, l);
+      if (back) { t.item = back.item; t.list = back.list; }
+      note(`Palautettu listalle ${l.title}: ${t.title}`);
+    }));
+  });
+};
 let mineTimer;
 $('mine').oninput = () => { clearTimeout(mineTimer); mineTimer = setTimeout(drawMine, 250); };
 async function drawLists() {
@@ -294,15 +389,22 @@ async function drawLists() {
   let pageToken;
   do {
     const data = await youtube('playlists', { part: 'snippet,contentDetails', mine: 'true', maxResults: '50', ...(pageToken && { pageToken }) });
-    for (const l of data.items) found.push({ id: l.id, title: l.snippet.title, artist: l.contentDetails.itemCount + ' kappaletta' });
+    for (const l of data.items) found.push({ id: l.id, title: l.snippet.title, count: l.contentDetails.itemCount, artist: l.contentDetails.itemCount + ' kappaletta' });
     pageToken = data.nextPageToken;
   } while (pageToken);
   lists = found;
   $('own').hidden = false;
+  $('addTo').replaceChildren(new Option('Lisää soiva listalle…', ''), ...lists.map((l) => new Option(l.title, l.id)));
+  drawEdit();
   drawMine();
 }
 const redirectUri = location.origin + location.pathname.replace(/index\.html$/, '');
-const setupLogin = () => { $('account').hidden = !localStorage.clientId; };
+let loginTimer;
+function setupLogin() { // nappi näkyy vain, kun kirjautumista tarvitaan
+  $('account').hidden = !localStorage.clientId || signedIn();
+  clearTimeout(loginTimer);
+  if (signedIn()) loginTimer = setTimeout(setupLogin, tokenEnds - Date.now() + 1000);
+}
 // Kirjautuminen siirtymällä Googlen sivulle ja takaisin, ilman Googlen skriptiä.
 $('login').onclick = () => {
   const state = crypto.randomUUID();
@@ -311,7 +413,7 @@ $('login').onclick = () => {
     client_id: localStorage.clientId,
     redirect_uri: redirectUri,
     response_type: 'token',
-    scope: 'https://www.googleapis.com/auth/youtube.readonly',
+    scope: WRITE,
     state,
   }));
 };
@@ -323,10 +425,13 @@ async function finishLogin() {
     delete sessionStorage.state;
     if (!expected || r.get('state') !== expected) return status('Kirjautuminen ei onnistunut. Yritä uudelleen.');
     if (!r.get('access_token')) return status('Kirjautuminen keskeytyi: ' + (r.get('error') || 'tuntematon syy'));
+    if (!(r.get('scope') || '').split(' ').includes(WRITE)) return status('Google ei antanut lupaa soittolistoihin. Kirjaudu uudelleen ja hyväksy lupa.');
+    sessionStorage.scope = WRITE;
     token = sessionStorage.token = r.get('access_token');
     tokenEnds = sessionStorage.tokenEnds = Date.now() + (Number(r.get('expires_in')) - 60) * 1000;
   }
-  if (!token || Date.now() >= tokenEnds) return;
+  setupLogin();
+  if (!signedIn()) return;
   status('Haetaan soittolistoja…');
   try { await drawLists(); status(); } catch (err) { status(err.message); }
 }
