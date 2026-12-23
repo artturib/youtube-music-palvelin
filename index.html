@@ -129,7 +129,7 @@ function parseLink(text) {
   const id = host === 'youtu.be' ? u.pathname.slice(1) : u.searchParams.get('v') || u.pathname.match(/^\/shorts\/([\w-]+)/)?.[1];
   return { video: /^[\w-]{11}$/.test(id || '') ? id : null, list: u.searchParams.get('list') };
 }
-let token = '', tokenEnds = 0, tokenClient; // tunniste pysyy vain muistissa
+let token = sessionStorage.token || '', tokenEnds = Number(sessionStorage.tokenEnds) || 0; // unohtuu, kun välilehti suljetaan
 const cache = new Map(); // säästää API-kiintiötä
 async function youtube(resource, params) {
   const key = localStorage.apiKey;
@@ -149,6 +149,7 @@ async function youtube(resource, params) {
   if (res.status === 429 || /quota|rateLimit/i.test(reason)) throw new Error('Päivän hakukiintiö on täynnä.');
   if (res.status === 401 && auth) {
     token = '';
+    delete sessionStorage.token;
     throw new Error('Kirjautuminen vanheni. Paina Kirjaudu Googlella.');
   }
   if (res.status === 404) throw new Error('Soittolistaa ei löytynyt. Onko se yksityinen?');
@@ -208,56 +209,35 @@ async function drawLists() {
   $('listsTitle').hidden = false;
   $('lists').replaceChildren(...lists.map((l) => row(l, () => playList(l.id), '')));
 }
-const GIS_URL = 'https://accounts.google.com/gsi/client';
-let gis; // latauksen lupaus, tyhjennetään virheessä jotta nappi voi yrittää uudelleen
-function loadGis() {
-  if (window.google?.accounts?.oauth2) return Promise.resolve();
-  return gis ??= new Promise((resolve, reject) => {
-    const g = document.createElement('script');
-    const fail = (msg) => { clearTimeout(timer); gis = null; g.remove(); reject(new Error(msg)); };
-    const timer = setTimeout(() => fail('Googlen kirjautumisen lataus kesti liian kauan. Yritä uudelleen.'), 20000);
-    g.src = GIS_URL;
-    g.onload = () => {
-      if (!window.google?.accounts?.oauth2) return fail('Googlen kirjautuminen latautui, mutta ei käynnistynyt.');
-      clearTimeout(timer);
-      resolve();
-    };
-    g.onerror = () => fail('Googlen kirjautumista ei saatu ladattua. Jokin estää osoitteen accounts.google.com, esim. mainosten esto-laajennus tai verkon suodatus.');
-    document.head.append(g);
-  });
-}
-async function setupLogin() {
-  const client_id = localStorage.clientId;
-  $('account').hidden = !client_id;
-  tokenClient = null;
-  if (!client_id) return false;
-  try {
-    await loadGis();
-    tokenClient = google.accounts.oauth2.initTokenClient({
-      client_id,
-      scope: 'https://www.googleapis.com/auth/youtube.readonly',
-      async callback(r) {
-        if (r.error || !r.access_token) return status('Kirjautuminen ei onnistunut.');
-        token = r.access_token;
-        tokenEnds = Date.now() + (r.expires_in - 60) * 1000;
-        status('Haetaan soittolistoja…');
-        try { await drawLists(); status(); } catch (err) { status(err.message); }
-      },
-      error_callback: (e) => status(e.type === 'popup_failed_to_open'
-        ? 'Selain esti kirjautumisikkunan. Salli ponnahdusikkunat tälle sivulle.' : 'Kirjautuminen keskeytyi.'),
-    });
-    return true;
-  } catch (err) {
-    status(err.message);
-    return false;
-  }
-}
-$('login').onclick = async () => {
-  if (tokenClient) return tokenClient.requestAccessToken();
-  status('Ladataan Googlen kirjautumista…');
-  // Ikkunan saa avata vain suoraan klikkauksesta, siksi toinen painallus.
-  if (await setupLogin()) status('Kirjautuminen on valmis. Paina Kirjaudu Googlella uudelleen.');
+const redirectUri = location.origin + location.pathname.replace(/index\.html$/, '');
+const setupLogin = () => { $('account').hidden = !localStorage.clientId; };
+// Kirjautuminen siirtymällä Googlen sivulle ja takaisin, ilman Googlen skriptiä.
+$('login').onclick = () => {
+  const state = crypto.randomUUID();
+  sessionStorage.state = state;
+  location.assign('https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
+    client_id: localStorage.clientId,
+    redirect_uri: redirectUri,
+    response_type: 'token',
+    scope: 'https://www.googleapis.com/auth/youtube.readonly',
+    state,
+  }));
 };
+async function finishLogin() {
+  const r = new URLSearchParams(location.hash.slice(1));
+  if (r.has('state')) {
+    history.replaceState(null, '', location.pathname); // tunniste pois osoiteriviltä
+    const expected = sessionStorage.state;
+    delete sessionStorage.state;
+    if (!expected || r.get('state') !== expected) return status('Kirjautuminen ei onnistunut. Yritä uudelleen.');
+    if (!r.get('access_token')) return status('Kirjautuminen keskeytyi: ' + (r.get('error') || 'tuntematon syy'));
+    token = sessionStorage.token = r.get('access_token');
+    tokenEnds = sessionStorage.tokenEnds = Date.now() + (Number(r.get('expires_in')) - 60) * 1000;
+  }
+  if (!token || Date.now() >= tokenEnds) return;
+  status('Haetaan soittolistoja…');
+  try { await drawLists(); status(); } catch (err) { status(err.message); }
+}
 $('clientform').onsubmit = (e) => {
   e.preventDefault();
   localStorage.clientId = $('client').value.trim();
@@ -332,6 +312,7 @@ window.onYouTubeIframeAPIReady = () => {
 };
 drawQueue();
 setupLogin();
+finishLogin();
 const s = document.createElement('script');
 s.src = 'https://www.youtube.com/iframe_api';
 s.onerror = () => status('YouTube-soitinta ei saatu ladattua.');

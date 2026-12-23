@@ -21,7 +21,7 @@ Soittolistan pitää olla julkinen tai piilotettu (unlisted), ei yksityinen.
 ## Omat soittolistat
 
 1. Luo Google Cloudissa OAuth Client ID, tyyppi "Web application".
-2. Lisää "Authorized JavaScript origins" -kohtaan sivun osoite ilman polkua, esim. `https://kayttaja.github.io`.
+2. Lisää "Authorized redirect URIs" -kohtaan sivun koko osoite loppukauttaviivoineen, esim. `https://kayttaja.github.io/repo/`.
 3. Lisää oma Google-tilisi testikäyttäjäksi (Audience, Test users).
 4. Liitä Client ID sivun Asetuksiin ja paina "Kirjaudu Googlella".
 
