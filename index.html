@@ -35,11 +35,19 @@
     </form>
     <div id="status" role="status"></div>
     <ul id="results"></ul>
+    <div class="row" id="account" hidden><button id="login">Kirjaudu Googlella</button></div>
+    <h2 id="listsTitle" hidden>Omat soittolistat</h2>
+    <ul id="lists"></ul>
     <details id="settings">
       <summary>Asetukset</summary>
       <p>Haku ja soittolistat vaativat YouTube Data API -avaimen. Se tallentuu vain tähän selaimeen.</p>
       <form id="keyform">
         <input id="key" type="password" autocomplete="off" aria-label="API-avain" placeholder="API-avain">
+        <button>Tallenna</button>
+      </form>
+      <p>Omat soittolistat vaativat OAuth-asiakastunnuksen (Client ID).</p>
+      <form id="clientform">
+        <input id="client" autocomplete="off" aria-label="Client ID" placeholder="….apps.googleusercontent.com">
         <button>Tallenna</button>
       </form>
     </details>
@@ -121,21 +129,28 @@ function parseLink(text) {
   const id = host === 'youtu.be' ? u.pathname.slice(1) : u.searchParams.get('v') || u.pathname.match(/^\/shorts\/([\w-]+)/)?.[1];
   return { video: /^[\w-]{11}$/.test(id || '') ? id : null, list: u.searchParams.get('list') };
 }
+let token = '', tokenEnds = 0, tokenClient; // tunniste pysyy vain muistissa
 const cache = new Map(); // säästää API-kiintiötä
 async function youtube(resource, params) {
   const key = localStorage.apiKey;
-  if (!key) {
+  const auth = token && Date.now() < tokenEnds ? token : '';
+  if (!key && !auth) {
     $('settings').open = true;
     throw new Error('Haku vaatii API-avaimen (Asetukset). Kappaleen linkin voi liittää ilmankin.');
   }
   let res, data;
   try {
-    res = await fetch(`https://www.googleapis.com/youtube/v3/${resource}?${new URLSearchParams({ part: 'snippet', key, ...params })}`);
+    res = await fetch(`https://www.googleapis.com/youtube/v3/${resource}?${new URLSearchParams({ part: 'snippet', ...(!auth && { key }), ...params })}`,
+      auth ? { headers: { Authorization: 'Bearer ' + auth } } : {});
     data = await res.json();
   } catch { throw new Error('YouTubeen ei saatu yhteyttä.'); }
   if (res.ok) return data;
   const reason = data.error?.errors?.[0]?.reason || '';
   if (res.status === 429 || /quota|rateLimit/i.test(reason)) throw new Error('Päivän hakukiintiö on täynnä.');
+  if (res.status === 401 && auth) {
+    token = '';
+    throw new Error('Kirjautuminen vanheni. Paina Kirjaudu Googlella.');
+  }
   if (res.status === 404) throw new Error('Soittolistaa ei löytynyt. Onko se yksityinen?');
   throw new Error('YouTube hylkäsi pyynnön. Tarkista API-avain ja sen rajoitukset.');
 }
@@ -167,6 +182,64 @@ $('keyform').onsubmit = (e) => {
   $('key').value = '';
   $('settings').open = false;
   status('Avain tallennettu.');
+};
+async function playList(id) {
+  const mine = ++request;
+  status('Haetaan…');
+  try {
+    const list = await playlist(id);
+    if (mine !== request) return;
+    if (!list.length) return status('Soittolista on tyhjä.');
+    const start = queue.length;
+    queue.push(...list);
+    play(start);
+  } catch (err) {
+    if (mine === request) status(err.message);
+  }
+}
+async function drawLists() {
+  const lists = [{ id: 'LL', title: 'Tykätyt videot', artist: '' }];
+  let pageToken;
+  do {
+    const data = await youtube('playlists', { part: 'snippet,contentDetails', mine: 'true', maxResults: '50', ...(pageToken && { pageToken }) });
+    for (const l of data.items) lists.push({ id: l.id, title: l.snippet.title, artist: l.contentDetails.itemCount + ' kappaletta' });
+    pageToken = data.nextPageToken;
+  } while (pageToken);
+  $('listsTitle').hidden = false;
+  $('lists').replaceChildren(...lists.map((l) => row(l, () => playList(l.id), '')));
+}
+function setupLogin() {
+  const client_id = localStorage.clientId;
+  $('account').hidden = !client_id;
+  if (!client_id) return;
+  const init = () => {
+    tokenClient = google.accounts.oauth2.initTokenClient({
+      client_id,
+      scope: 'https://www.googleapis.com/auth/youtube.readonly',
+      async callback(r) {
+        if (r.error || !r.access_token) return status('Kirjautuminen ei onnistunut.');
+        token = r.access_token;
+        tokenEnds = Date.now() + (r.expires_in - 60) * 1000;
+        status('Haetaan soittolistoja…');
+        try { await drawLists(); status(); } catch (err) { status(err.message); }
+      },
+      error_callback: () => status('Kirjautuminen keskeytyi.'),
+    });
+  };
+  if (window.google?.accounts) return init();
+  const g = document.createElement('script');
+  g.src = 'https://accounts.google.com/gsi/client';
+  g.onload = init;
+  g.onerror = () => status('Google-kirjautumista ei saatu ladattua.');
+  document.head.append(g);
+}
+$('login').onclick = () => tokenClient ? tokenClient.requestAccessToken() : status('Kirjautuminen latautuu vielä, yritä hetken päästä uudelleen.');
+$('clientform').onsubmit = (e) => {
+  e.preventDefault();
+  localStorage.clientId = $('client').value.trim();
+  $('client').value = '';
+  setupLogin();
+  status('Client ID tallennettu.');
 };
 let request = 0;
 $('form').onsubmit = async (e) => {
@@ -234,6 +307,7 @@ window.onYouTubeIframeAPIReady = () => {
   });
 };
 drawQueue();
+setupLogin();
 const s = document.createElement('script');
 s.src = 'https://www.youtube.com/iframe_api';
 s.onerror = () => status('YouTube-soitinta ei saatu ladattua.');

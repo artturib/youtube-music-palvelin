@@ -17,3 +17,12 @@ Kappaleen linkin voi liittää hakukenttään heti. Haku ja soittolistalinkit va
 4. Liitä avain sivun Asetuksiin. Älä kirjoita sitä `index.html`-tiedostoon.
 
 Soittolistan pitää olla julkinen tai piilotettu (unlisted), ei yksityinen.
+
+## Omat soittolistat
+
+1. Luo Google Cloudissa OAuth Client ID, tyyppi "Web application".
+2. Lisää "Authorized JavaScript origins" -kohtaan sivun osoite ilman polkua, esim. `https://kayttaja.github.io`.
+3. Lisää oma Google-tilisi testikäyttäjäksi (Audience, Test users).
+4. Liitä Client ID sivun Asetuksiin ja paina "Kirjaudu Googlella".
+
+Sivu pyytää vain lukuoikeuden. Kirjautuminen vanhenee noin tunnissa.
