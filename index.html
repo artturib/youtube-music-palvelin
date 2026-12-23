@@ -208,11 +208,31 @@ async function drawLists() {
   $('listsTitle').hidden = false;
   $('lists').replaceChildren(...lists.map((l) => row(l, () => playList(l.id), '')));
 }
-function setupLogin() {
+const GIS_URL = 'https://accounts.google.com/gsi/client';
+let gis; // latauksen lupaus, tyhjennetään virheessä jotta nappi voi yrittää uudelleen
+function loadGis() {
+  if (window.google?.accounts?.oauth2) return Promise.resolve();
+  return gis ??= new Promise((resolve, reject) => {
+    const g = document.createElement('script');
+    const fail = (msg) => { clearTimeout(timer); gis = null; g.remove(); reject(new Error(msg)); };
+    const timer = setTimeout(() => fail('Googlen kirjautumisen lataus kesti liian kauan. Yritä uudelleen.'), 20000);
+    g.src = GIS_URL;
+    g.onload = () => {
+      if (!window.google?.accounts?.oauth2) return fail('Googlen kirjautuminen latautui, mutta ei käynnistynyt.');
+      clearTimeout(timer);
+      resolve();
+    };
+    g.onerror = () => fail('Googlen kirjautumista ei saatu ladattua. Jokin estää osoitteen accounts.google.com, esim. mainosten esto-laajennus tai verkon suodatus.');
+    document.head.append(g);
+  });
+}
+async function setupLogin() {
   const client_id = localStorage.clientId;
   $('account').hidden = !client_id;
-  if (!client_id) return;
-  const init = () => {
+  tokenClient = null;
+  if (!client_id) return false;
+  try {
+    await loadGis();
     tokenClient = google.accounts.oauth2.initTokenClient({
       client_id,
       scope: 'https://www.googleapis.com/auth/youtube.readonly',
@@ -223,23 +243,27 @@ function setupLogin() {
         status('Haetaan soittolistoja…');
         try { await drawLists(); status(); } catch (err) { status(err.message); }
       },
-      error_callback: () => status('Kirjautuminen keskeytyi.'),
+      error_callback: (e) => status(e.type === 'popup_failed_to_open'
+        ? 'Selain esti kirjautumisikkunan. Salli ponnahdusikkunat tälle sivulle.' : 'Kirjautuminen keskeytyi.'),
     });
-  };
-  if (window.google?.accounts) return init();
-  const g = document.createElement('script');
-  g.src = 'https://accounts.google.com/gsi/client';
-  g.onload = init;
-  g.onerror = () => status('Google-kirjautumista ei saatu ladattua.');
-  document.head.append(g);
+    return true;
+  } catch (err) {
+    status(err.message);
+    return false;
+  }
 }
-$('login').onclick = () => tokenClient ? tokenClient.requestAccessToken() : status('Kirjautuminen latautuu vielä, yritä hetken päästä uudelleen.');
+$('login').onclick = async () => {
+  if (tokenClient) return tokenClient.requestAccessToken();
+  status('Ladataan Googlen kirjautumista…');
+  // Ikkunan saa avata vain suoraan klikkauksesta, siksi toinen painallus.
+  if (await setupLogin()) status('Kirjautuminen on valmis. Paina Kirjaudu Googlella uudelleen.');
+};
 $('clientform').onsubmit = (e) => {
   e.preventDefault();
   localStorage.clientId = $('client').value.trim();
   $('client').value = '';
-  setupLogin();
   status('Client ID tallennettu.');
+  setupLogin();
 };
 let request = 0;
 $('form').onsubmit = async (e) => {
