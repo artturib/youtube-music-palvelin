@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="fi">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Musiikki</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #121212; color: #eee; font: 16px system-ui, sans-serif }
+  main { display: grid; grid-template-columns: 1fr 340px; gap: 24px; max-width: 1200px; margin: auto; padding: 16px }
+  @media (max-width: 760px) { main { grid-template-columns: 1fr } }
+  form, .row { display: flex; gap: 8px }
+  input { flex: 1; min-width: 0 }
+  input, button { font: inherit; color: inherit; background: #262626; border: 1px solid #555; border-radius: 6px; padding: 10px 12px }
+  button { cursor: pointer }
+  button:hover { background: #383838 }
+  h2 { font-size: 16px; margin: 20px 0 8px }
+  ul { list-style: none; margin: 0; padding: 0 }
+  li { display: flex; gap: 6px; padding: 3px 0 }
+  li button:first-child { flex: 1; min-width: 0; text-align: left; background: none; border-color: transparent }
+  li button:first-child:hover { background: #262626 }
+  li.now button:first-child { background: #203d2b }
+  small { display: block; color: #aaa }
+  #video { width: 100%; height: 200px; background: #000 }
+  #video iframe { width: 100%; height: 100%; border: 0; display: block }
+  #status { min-height: 24px; margin: 8px 0; color: #ffc46b }
+  details { margin-top: 24px; color: #aaa }
+  .row { margin-top: 8px } .row button { flex: 1 }
+</style>
+<main>
+  <section>
+    <form id="form">
+      <input id="q" aria-label="Haku tai linkki" placeholder="Hae musiikkia tai liitä YouTube-linkki" autofocus>
+      <button>Hae</button>
+    </form>
+    <div id="status" role="status"></div>
+    <ul id="results"></ul>
+    <details id="settings">
+      <summary>Asetukset</summary>
+      <p>Haku ja soittolistat vaativat YouTube Data API -avaimen. Se tallentuu vain tähän selaimeen.</p>
+      <form id="keyform">
+        <input id="key" type="password" autocomplete="off" aria-label="API-avain" placeholder="API-avain">
+        <button>Tallenna</button>
+      </form>
+    </details>
+  </section>
+  <aside>
+    <div id="video"><div id="player"></div></div>
+    <div class="row">
+      <button id="prev">Edellinen</button><button id="toggle">Soita</button><button id="next">Seuraava</button>
+    </div>
+    <h2>Jono</h2>
+    <ul id="queue"></ul>
+    <div class="row"><button id="clear">Tyhjennä jono</button></div>
+  </aside>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let queue = [], now = -1, player, ready = false, pending = false;
+try {
+  const saved = JSON.parse(localStorage.musiikki);
+  if (Array.isArray(saved.queue)) { queue = saved.queue; now = saved.now; }
+} catch {}
+
+const status = (t = '') => { $('status').textContent = t; };
+const save = () => { localStorage.musiikki = JSON.stringify({ queue, now }); };
+
+function button(text, label, fn) {
+  const b = document.createElement('button');
+  b.textContent = text;
+  if (label) b.setAttribute('aria-label', label);
+  b.onclick = fn;
+  return b;
+}
+function row(t, onPlay, extra) {
+  const li = document.createElement('li');
+  const main = button(t.title, '', onPlay);
+  const artist = document.createElement('small');
+  artist.textContent = t.artist;
+  main.append(artist);
+  li.append(main, extra);
+  return li;
+}
+function drawQueue() {
+  $('queue').replaceChildren(...queue.map((t, i) => {
+    const li = row(t, () => play(i), button('×', 'Poista ' + t.title, () => remove(i)));
+    if (i === now) li.className = 'now';
+    return li;
+  }));
+  save();
+}
+function drawResults(list) {
+  $('results').replaceChildren(...list.map((t) => row(t,
+    () => { queue.splice(now + 1, 0, t); play(now + 1); },
+    button('+', 'Lisää jonoon ' + t.title, () => { queue.push(t); drawQueue(); }))));
+}
+function play(i) {
+  if (!queue[i]) return;
+  now = i;
+  status();
+  drawQueue();
+  if (ready) player.loadVideoById(queue[i].id); else pending = true;
+}
+function remove(i) {
+  const current = i === now;
+  queue.splice(i, 1);
+  if (i < now) now--;
+  if (current) {
+    if (queue[i]) return play(i);
+    now = queue.length - 1;
+    if (ready) player.stopVideo();
+  }
+  drawQueue();
+}
+
+function parseLink(text) {
+  let u;
+  try { u = new URL(text); } catch { return null; }
+  const host = u.hostname.replace(/^(www|m|music)\./, '');
+  if (host !== 'youtube.com' && host !== 'youtu.be') return null;
+  const id = host === 'youtu.be' ? u.pathname.slice(1) : u.searchParams.get('v') || u.pathname.match(/^\/shorts\/([\w-]+)/)?.[1];
+  return { video: /^[\w-]{11}$/.test(id || '') ? id : null, list: u.searchParams.get('list') };
+}
+const cache = new Map(); // säästää API-kiintiötä
+async function youtube(resource, params) {
+  const key = localStorage.apiKey;
+  if (!key) {
+    $('settings').open = true;
+    throw new Error('Haku vaatii API-avaimen (Asetukset). Kappaleen linkin voi liittää ilmankin.');
+  }
+  let res, data;
+  try {
+    res = await fetch(`https://www.googleapis.com/youtube/v3/${resource}?${new URLSearchParams({ part: 'snippet', key, ...params })}`);
+    data = await res.json();
+  } catch { throw new Error('YouTubeen ei saatu yhteyttä.'); }
+  if (res.ok) return data;
+  const reason = data.error?.errors?.[0]?.reason || '';
+  if (res.status === 429 || /quota|rateLimit/i.test(reason)) throw new Error('Päivän hakukiintiö on täynnä.');
+  if (res.status === 404) throw new Error('Soittolistaa ei löytynyt. Onko se yksityinen?');
+  throw new Error('YouTube hylkäsi pyynnön. Tarkista API-avain ja sen rajoitukset.');
+}
+// Hakutulosten otsikot tulevat HTML-koodattuina.
+const decode = (t) => new DOMParser().parseFromString(t, 'text/html').documentElement.textContent;
+async function search(q) {
+  if (cache.has(q)) return cache.get(q);
+  const data = await youtube('search', { q, type: 'video', videoCategoryId: '10', videoEmbeddable: 'true', maxResults: '20' });
+  const list = data.items.map((i) => ({ id: i.id.videoId, title: decode(i.snippet.title), artist: decode(i.snippet.channelTitle) }));
+  cache.set(q, list);
+  return list;
+}
+async function playlist(id) {
+  const out = [];
+  let pageToken;
+  do {
+    const data = await youtube('playlistItems', { playlistId: id, maxResults: '50', ...(pageToken && { pageToken }) });
+    for (const { snippet: t } of data.items) {
+      // Kanava puuttuu poistetuilta ja yksityisiltä videoilta.
+      if (t.videoOwnerChannelTitle) out.push({ id: t.resourceId.videoId, title: t.title, artist: t.videoOwnerChannelTitle });
+    }
+    pageToken = data.nextPageToken;
+  } while (pageToken && out.length < 300);
+  return out;
+}
+$('keyform').onsubmit = (e) => {
+  e.preventDefault();
+  localStorage.apiKey = $('key').value.trim();
+  $('key').value = '';
+  $('settings').open = false;
+  status('Avain tallennettu.');
+};
+let request = 0;
+$('form').onsubmit = async (e) => {
+  e.preventDefault();
+  const q = $('q').value.trim();
+  if (!q) return;
+  const mine = ++request;
+  const link = parseLink(q);
+  // Yksittäinen kappale voittaa, jos linkissä on myös lista (esim. automaattinen radio).
+  if (link?.video) {
+    queue.splice(now + 1, 0, { id: link.video, title: 'Linkki ' + link.video, artist: 'YouTube' });
+    $('q').value = '';
+    return play(now + 1);
+  }
+  if (link && !link.list) return status('Linkistä ei löytynyt kappaletta tai soittolistaa.');
+  status('Haetaan…');
+  try {
+    const list = await (link ? playlist(link.list) : search(q));
+    if (mine !== request) return;
+    if (link && list.length) {
+      const start = queue.length;
+      queue.push(...list);
+      $('q').value = '';
+      play(start);
+    } else {
+      drawResults(list);
+      status(list.length ? '' : 'Ei tuloksia.');
+    }
+  } catch (err) {
+    if (mine === request) status(err.message);
+  }
+};
+
+$('prev').onclick = () => play(now - 1);
+$('next').onclick = () => play(now + 1);
+$('clear').onclick = () => { queue = []; now = -1; if (ready) player.stopVideo(); drawQueue(); };
+$('toggle').onclick = () => {
+  if (!ready) return;
+  const s = player.getPlayerState();
+  if (s === 1 || s === 3) player.pauseVideo();
+  else if (s === 2) player.playVideo();
+  else play(now < 0 ? 0 : now);
+};
+
+window.onYouTubeIframeAPIReady = () => {
+  player = new YT.Player('player', {
+    width: 340, height: 200, // pieni soitin = matala kuvanlaatu = vähemmän kuormaa
+    playerVars: { playsinline: 1, rel: 0, origin: location.origin },
+    events: {
+      onReady() { ready = true; if (pending) play(now); },
+      onStateChange({ data }) {
+        $('toggle').textContent = data === 1 || data === 3 ? 'Tauko' : 'Soita';
+        if (data === 0) play(now + 1);
+        const t = queue[now], info = data === 1 && player.getVideoData?.();
+        if (t && info && info.video_id === t.id && info.title && t.title === 'Linkki ' + t.id) {
+          t.title = info.title; t.artist = info.author || 'YouTube'; drawQueue();
+        }
+      },
+      onError({ data }) {
+        const title = queue[now]?.title || 'Kappale';
+        play(now + 1);
+        status(`${title}: ei voi soittaa täällä (virhe ${data}).`);
+      },
+    },
+  });
+};
+drawQueue();
+const s = document.createElement('script');
+s.src = 'https://www.youtube.com/iframe_api';
+s.onerror = () => status('YouTube-soitinta ei saatu ladattua.');
+document.head.append(s);
+</script>
+</html>

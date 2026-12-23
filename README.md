@@ -1,0 +1,19 @@
+# Kevyt musiikkisoitin
+
+Yksi staattinen sivu (`index.html`), joka soittaa musiikkia YouTuben virallisella upotussoittimella.
+Sivu pitää avata http(s)-osoitteesta. Suoraan tiedostona avattuna YouTube-soitin ei toimi.
+
+## Paikallinen kokeilu
+
+    python3 -m http.server 8080
+
+## Haku ja soittolistat
+
+Kappaleen linkin voi liittää hakukenttään heti. Haku ja soittolistalinkit vaativat ilmaisen API-avaimen:
+
+1. Luo projekti: https://console.cloud.google.com/
+2. Ota käyttöön "YouTube Data API v3".
+3. Luo API-avain kohdassa Credentials. Rajaa se tähän rajapintaan ja sivusi osoitteeseen (HTTP referrer).
+4. Liitä avain sivun Asetuksiin. Älä kirjoita sitä `index.html`-tiedostoon.
+
+Soittolistan pitää olla julkinen tai piilotettu (unlisted), ei yksityinen.
