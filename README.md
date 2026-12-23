@@ -26,3 +26,6 @@ Soittolistan pitää olla julkinen tai piilotettu (unlisted), ei yksityinen.
 4. Liitä Client ID sivun Asetuksiin ja paina "Kirjaudu Googlella".
 
 Sivu pyytää vain lukuoikeuden. Kirjautuminen vanhenee noin tunnissa.
+
+Listat soivat oletuksena sekoitettuna. "Hae omista listoista" etsii listojen nimistä ja kappaleista.
+Ensimmäinen haku lukee kaikki listat (enintään noin 1000 kappaletta listaa kohden). Lataa sivu uudelleen, jos muutat listoja.

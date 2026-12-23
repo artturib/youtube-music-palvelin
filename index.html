@@ -4,6 +4,9 @@
 <meta name="viewport" content="width=device-width">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <title>Musiikki</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#121212">
 <style>
   * { box-sizing: border-box }
   body { margin: 0; background: #121212; color: #eee; font: 16px system-ui, sans-serif }
@@ -14,6 +17,9 @@
   input, button { font: inherit; color: inherit; background: #262626; border: 1px solid #555; border-radius: 6px; padding: 10px 12px }
   button { cursor: pointer }
   button:hover { background: #383838 }
+  [hidden] { display: none !important }
+  label { display: block; margin: 10px 0 } input[type=checkbox] { width: 18px; height: 18px; vertical-align: middle }
+  #mineStatus { color: #aaa }
   h2 { font-size: 16px; margin: 20px 0 8px }
   ul { list-style: none; margin: 0; padding: 0 }
   li { display: flex; gap: 6px; padding: 3px 0 }
@@ -36,8 +42,14 @@
     <div id="status" role="status"></div>
     <ul id="results"></ul>
     <div class="row" id="account" hidden><button id="login">Kirjaudu Googlella</button></div>
-    <h2 id="listsTitle" hidden>Omat soittolistat</h2>
-    <ul id="lists"></ul>
+    <div id="own" hidden>
+      <h2>Omat soittolistat</h2>
+      <div class="row"><input id="mine" type="search" aria-label="Hae omista listoista" placeholder="Hae omista listoista (lista, kappale tai artisti)"></div>
+      <label><input id="shuffle" type="checkbox"> Soita listat sekoitettuna</label>
+      <div id="mineStatus" role="status"></div>
+      <ul id="lists"></ul>
+      <ul id="hits"></ul>
+    </div>
     <details id="settings">
       <summary>Asetukset</summary>
       <p>Haku ja soittolistat vaativat YouTube Data API -avaimen. Se tallentuu vain tähän selaimeen.</p>
@@ -59,7 +71,7 @@
     </div>
     <h2>Jono</h2>
     <ul id="queue"></ul>
-    <div class="row"><button id="clear">Tyhjennä jono</button></div>
+    <div class="row"><button id="mix">Sekoita jono</button><button id="clear">Tyhjennä jono</button></div>
   </aside>
 </main>
 <script>
@@ -90,11 +102,20 @@ function row(t, onPlay, extra) {
   return li;
 }
 function drawQueue() {
-  $('queue').replaceChildren(...queue.map((t, i) => {
+  // Pitkästä jonosta piirretään vain osa, jotta sivu pysyy kevyenä.
+  const from = Math.max(0, now - 3), shown = queue.slice(from, from + 60);
+  $('queue').replaceChildren(...shown.map((t, k) => {
+    const i = from + k;
     const li = row(t, () => play(i), button('×', 'Poista ' + t.title, () => remove(i)));
     if (i === now) li.className = 'now';
     return li;
   }));
+  const rest = queue.length - from - shown.length;
+  if (rest > 0) {
+    const li = document.createElement('li');
+    li.textContent = `… ja ${rest} muuta`;
+    $('queue').append(li);
+  }
   save();
 }
 function drawResults(list) {
@@ -174,7 +195,7 @@ async function playlist(id) {
       if (t.videoOwnerChannelTitle) out.push({ id: t.resourceId.videoId, title: t.title, artist: t.videoOwnerChannelTitle });
     }
     pageToken = data.nextPageToken;
-  } while (pageToken && out.length < 300);
+  } while (pageToken && out.length < 1000);
   return out;
 }
 $('keyform').onsubmit = (e) => {
@@ -184,13 +205,32 @@ $('keyform').onsubmit = (e) => {
   $('settings').open = false;
   status('Avain tallennettu.');
 };
+function shuffle(a) {
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+$('shuffle').checked = localStorage.shuffle !== '0';
+$('shuffle').onchange = () => { localStorage.shuffle = $('shuffle').checked ? '1' : '0'; };
+$('mix').onclick = () => { queue.push(...shuffle(queue.splice(now + 1))); drawQueue(); };
+
+let lists = [];
+const tracks = new Map(); // listan id -> kappaleet, muistissa sivun lataukseen asti
+async function listTracks(id) {
+  if (!tracks.has(id)) tracks.set(id, await playlist(id));
+  return tracks.get(id);
+}
 async function playList(id) {
   const mine = ++request;
   status('Haetaan…');
   try {
-    const list = await playlist(id);
+    const list = [...await listTracks(id)];
     if (mine !== request) return;
     if (!list.length) return status('Soittolista on tyhjä.');
+    if ($('shuffle').checked) shuffle(list);
+    queue = queue.slice(-50); // vanhaa jonoa ei kasvateta loputtomiin
     const start = queue.length;
     queue.push(...list);
     play(start);
@@ -198,16 +238,68 @@ async function playList(id) {
     if (mine === request) status(err.message);
   }
 }
+
+// Vertailu ilman isoja kirjaimia ja tarkkeita: "bjork" löytää myös "Björk".
+const norm = (t) => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+let index = null, indexing = null, indexNote = '';
+async function buildIndex() {
+  const todo = [...lists];
+  let done = 0, failed = 0, stop = null;
+  const worker = async () => {
+    while (todo.length && !stop) {
+      const l = todo.shift();
+      try { await listTracks(l.id); } catch (err) {
+        failed++;
+        if (!/ei löytynyt/.test(err.message)) stop = err; // esim. vanhentunut kirjautuminen
+      }
+      $('mineStatus').textContent = `Luetaan listoja ${++done}/${lists.length}…`;
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  if (stop) throw stop;
+  const seen = new Map();
+  for (const l of lists) for (const t of tracks.get(l.id) || []) {
+    const hit = seen.get(t.id);
+    if (hit) { if (!hit.where.includes(l.title)) hit.where.push(l.title); }
+    else seen.set(t.id, { t, key: norm(t.title + ' ' + t.artist), where: [l.title] });
+  }
+  index = [...seen.values()];
+  indexNote = failed ? ` (${failed} listaa ei voitu lukea)` : '';
+}
+async function drawMine() {
+  const words = norm($('mine').value).split(/\s+/).filter(Boolean);
+  const match = (key) => words.every((w) => key.includes(w));
+  $('lists').replaceChildren(...lists.filter((l) => match(norm(l.title))).map((l) => row(l, () => playList(l.id), '')));
+  $('hits').replaceChildren();
+  $('mineStatus').textContent = '';
+  if (words.join('').length < 2) return;
+  if (!index) {
+    try { await (indexing ??= buildIndex()); } catch (err) {
+      $('mineStatus').textContent = err.message;
+      return;
+    } finally { indexing = null; }
+    return drawMine(); // hakusana on voinut muuttua latauksen aikana
+  }
+  const hits = index.filter((h) => match(h.key));
+  $('mineStatus').textContent = (hits.length > 50 ? `${hits.length} kappaletta, näytetään 50` : `${hits.length} kappaletta`) + indexNote;
+  $('hits').replaceChildren(...hits.slice(0, 50).map(({ t, where }) => row(
+    { title: t.title, artist: t.artist + ' · ' + where.join(', ') },
+    () => { queue.splice(now + 1, 0, t); play(now + 1); },
+    button('+', 'Lisää jonoon ' + t.title, () => { queue.push(t); drawQueue(); }))));
+}
+let mineTimer;
+$('mine').oninput = () => { clearTimeout(mineTimer); mineTimer = setTimeout(drawMine, 250); };
 async function drawLists() {
-  const lists = [{ id: 'LL', title: 'Tykätyt videot', artist: '' }];
+  const found = [{ id: 'LL', title: 'Tykätyt videot', artist: '' }];
   let pageToken;
   do {
     const data = await youtube('playlists', { part: 'snippet,contentDetails', mine: 'true', maxResults: '50', ...(pageToken && { pageToken }) });
-    for (const l of data.items) lists.push({ id: l.id, title: l.snippet.title, artist: l.contentDetails.itemCount + ' kappaletta' });
+    for (const l of data.items) found.push({ id: l.id, title: l.snippet.title, artist: l.contentDetails.itemCount + ' kappaletta' });
     pageToken = data.nextPageToken;
   } while (pageToken);
-  $('listsTitle').hidden = false;
-  $('lists').replaceChildren(...lists.map((l) => row(l, () => playList(l.id), '')));
+  lists = found;
+  $('own').hidden = false;
+  drawMine();
 }
 const redirectUri = location.origin + location.pathname.replace(/index\.html$/, '');
 const setupLogin = () => { $('account').hidden = !localStorage.clientId; };
