@@ -66,6 +66,7 @@
         <input id="client" autocomplete="off" aria-label="Client ID" placeholder="….apps.googleusercontent.com">
         <button>Tallenna</button>
       </form>
+      <p><button id="logout" hidden>Kirjaudu ulos</button></p>
     </details>
   </section>
   <aside>
@@ -86,6 +87,12 @@
   </aside>
 </main>
 <script>
+// Luvan uusinta avaa pienen ikkunan, joka vain välittää Googlen vastauksen soittimelle ja sulkeutuu.
+const isReply = new URLSearchParams(location.hash.slice(1)).get('state')?.startsWith('popup.');
+if (isReply) {
+  new BroadcastChannel('kirjautuminen').postMessage(location.hash.slice(1));
+  setTimeout(() => window.close(), 200);
+}
 const $ = (id) => document.getElementById(id);
 let queue = [], now = -1, player, ready = false, pending = false;
 try {
@@ -165,10 +172,15 @@ function parseLink(text) {
 const WRITE = 'https://www.googleapis.com/auth/youtube'; // luku- ja muokkausoikeus
 let token = sessionStorage.scope === WRITE && sessionStorage.token || '', tokenEnds = Number(sessionStorage.tokenEnds) || 0; // unohtuu, kun välilehti suljetaan
 const cache = new Map(); // säästää API-kiintiötä
-const signedIn = () => Boolean(token) && Date.now() < tokenEnds;
-async function youtube(resource, params, { method = 'GET', body } = {}) {
-  const key = localStorage.apiKey, auth = signedIn();
+const tokenValid = () => Boolean(token) && Date.now() < tokenEnds;
+// "stay" = lupa on annettu tässä selaimessa, joten tunniste voidaan uusia kysymättä.
+const signedIn = () => tokenValid() || (localStorage.stay === '1' && Boolean(localStorage.clientId));
+async function youtube(resource, params, options = {}) {
+  const { method = 'GET', body, retried } = options;
+  const key = localStorage.apiKey;
   const personal = method !== 'GET' || params.mine || lists.some((l) => l.id === params.playlistId);
+  if (!tokenValid() && signedIn() && (personal || !key)) await renew();
+  const auth = tokenValid();
   if (personal && !auth) {
     setupLogin();
     throw new Error('Kirjautuminen on vanhentunut. Paina Kirjaudu Googlella.');
@@ -194,6 +206,8 @@ async function youtube(resource, params, { method = 'GET', body } = {}) {
   if (res.status === 401 && auth) {
     token = '';
     delete sessionStorage.token;
+    if (!retried && signedIn()) return youtube(resource, params, { ...options, retried: true });
+    delete localStorage.stay;
     setupLogin();
     throw fail('Kirjautuminen on vanhentunut. Paina Kirjaudu Googlella.');
   }
@@ -422,23 +436,73 @@ const redirectUri = location.origin + location.pathname.replace(/index\.html$/, 
 let loginTimer;
 function setupLogin() { // nappi näkyy vain, kun kirjautumista tarvitaan
   $('account').hidden = !localStorage.clientId || signedIn();
+  $('logout').hidden = !signedIn();
   clearTimeout(loginTimer);
-  if (signedIn()) loginTimer = setTimeout(setupLogin, tokenEnds - Date.now() + 1000);
+  if (tokenValid()) loginTimer = setTimeout(setupLogin, tokenEnds - Date.now() + 1000);
   $('q').placeholder = signedIn() || localStorage.apiKey ? 'Hae musiikkia tai liitä YouTube-linkki' : 'Liitä YouTube-linkki';
   drawEdit();
   drawMine();
 }
 // Kirjautuminen siirtymällä Googlen sivulle ja takaisin, ilman Googlen skriptiä.
-$('login').onclick = () => {
-  const state = crypto.randomUUID();
-  sessionStorage.state = state;
-  location.assign('https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
+function authUrl(state, silent) {
+  return 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
     client_id: localStorage.clientId,
     redirect_uri: redirectUri,
     response_type: 'token',
     scope: WRITE,
     state,
-  }));
+    ...(silent && { prompt: 'none' }),
+  });
+}
+function redirectLogin(silent) {
+  sessionStorage.state = (silent ? 'silent.' : 'login.') + crypto.randomUUID();
+  location[silent ? 'replace' : 'assign'](authUrl(sessionStorage.state, silent));
+}
+$('login').onclick = () => redirectLogin(false);
+function acceptToken(r) {
+  if (!r.get('access_token') || !(r.get('scope') || '').split(' ').includes(WRITE)) return false;
+  sessionStorage.scope = WRITE;
+  token = sessionStorage.token = r.get('access_token');
+  tokenEnds = sessionStorage.tokenEnds = Date.now() + (Number(r.get('expires_in')) - 60) * 1000;
+  localStorage.stay = '1';
+  setupLogin();
+  return true;
+}
+// Uusii tunnisteen pienessä ikkunassa, jotta musiikki ei katkea.
+let renewing = null;
+function renew() {
+  return renewing ??= new Promise((resolve, reject) => {
+    const state = 'popup.' + crypto.randomUUID();
+    const channel = new BroadcastChannel('kirjautuminen');
+    const end = (error) => {
+      clearTimeout(timer);
+      channel.close();
+      renewing = null;
+      if (!error) return resolve();
+      delete localStorage.stay;
+      setupLogin();
+      reject(new Error(error));
+    };
+    const timer = setTimeout(() => end('Kirjautumisen uusinta ei onnistunut. Paina Kirjaudu Googlella.'), 20000);
+    channel.onmessage = ({ data }) => {
+      const r = new URLSearchParams(data);
+      if (r.get('state') !== state) return;
+      end(acceptToken(r) ? '' : 'Google pyytää kirjautumaan uudelleen. Paina Kirjaudu Googlella.');
+    };
+    if (!window.open(authUrl(state, true), '_blank', 'popup,width=420,height=320')) {
+      end('Selain esti kirjautumisen uusinnan. Salli ponnahdusikkunat tälle sivulle ja paina Kirjaudu Googlella.');
+    }
+  });
+}
+$('logout').onclick = () => {
+  token = '';
+  for (const k of ['token', 'tokenEnds', 'scope']) delete sessionStorage[k];
+  delete localStorage.stay;
+  lists = [];
+  tracks.clear();
+  index = null;
+  setupLogin();
+  status('Kirjauduit ulos soittimesta.');
 };
 async function finishLogin() {
   const r = new URLSearchParams(location.hash.slice(1));
@@ -447,14 +511,18 @@ async function finishLogin() {
     const expected = sessionStorage.state;
     delete sessionStorage.state;
     if (!expected || r.get('state') !== expected) return status('Kirjautuminen ei onnistunut. Yritä uudelleen.');
-    if (!r.get('access_token')) return status('Kirjautuminen keskeytyi: ' + (r.get('error') || 'tuntematon syy'));
-    if (!(r.get('scope') || '').split(' ').includes(WRITE)) return status('Google ei antanut lupaa soittolistoihin. Kirjaudu uudelleen ja hyväksy lupa.');
-    sessionStorage.scope = WRITE;
-    token = sessionStorage.token = r.get('access_token');
-    tokenEnds = sessionStorage.tokenEnds = Date.now() + (Number(r.get('expires_in')) - 60) * 1000;
+    if (!acceptToken(r)) {
+      delete localStorage.stay; // ei yritetä automaattisesti uudelleen
+      setupLogin();
+      if (expected.startsWith('silent.')) return;
+      return status(r.get('error') ? 'Kirjautuminen keskeytyi: ' + r.get('error') : 'Google ei antanut lupaa soittolistoihin. Kirjaudu uudelleen ja hyväksy lupa.');
+    }
   }
-  setupLogin();
-  if (!signedIn()) return;
+  if (!tokenValid()) {
+    // Sivua avattaessa mikään ei vielä soi, joten uusinta käy huomaamatta siirtymällä.
+    if (signedIn() && navigator.onLine) redirectLogin(true);
+    return;
+  }
   status('Haetaan soittolistoja…');
   try { await drawLists(); status(); } catch (err) { status(err.message); }
 }
@@ -533,12 +601,14 @@ window.onYouTubeIframeAPIReady = () => {
     },
   });
 };
-drawQueue();
-setupLogin();
-finishLogin();
-const s = document.createElement('script');
-s.src = 'https://www.youtube.com/iframe_api';
-s.onerror = () => status('YouTube-soitinta ei saatu ladattua.');
-document.head.append(s);
+if (!isReply) {
+  drawQueue();
+  setupLogin();
+  finishLogin();
+  const s = document.createElement('script');
+  s.src = 'https://www.youtube.com/iframe_api';
+  s.onerror = () => status('YouTube-soitinta ei saatu ladattua.');
+  document.head.append(s);
+}
 </script>
 </html>

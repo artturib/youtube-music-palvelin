@@ -25,7 +25,8 @@ Soittolistan pitää olla julkinen tai piilotettu (unlisted), ei yksityinen.
 3. Lisää oma Google-tilisi testikäyttäjäksi (Audience, Test users).
 4. Liitä Client ID sivun Asetuksiin ja paina "Kirjaudu Googlella".
 
-Sivu pyytää oikeuden hallita YouTube-tiliä, koska listojen muokkaus vaatii sen. Se muuttaa listoja vain napeista. Kirjautuminen vanhenee noin tunnissa.
+Sivu pyytää oikeuden hallita YouTube-tiliä, koska listojen muokkaus vaatii sen. Se muuttaa listoja vain napeista. Googlen tunniste vanhenee tunnissa, mutta sivu uusii sen itse: avattaessa siirtymällä ja käytön aikana pienessä ikkunassa (salli ponnahdusikkunat).
+Testitilassa Google vaatii uuden hyväksynnän noin viikon välein. "Publish app" (Audience) poistaa sen.
 
 Listat soivat oletuksena sekoitettuna. "Hae omista listoista" etsii listojen nimistä ja kappaleista.
 Ensimmäinen haku lukee kaikki listat (enintään noin 1000 kappaletta listaa kohden). Lataa sivu uudelleen, jos muutat listoja.
