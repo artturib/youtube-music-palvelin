@@ -19,6 +19,7 @@
   button:hover { background: #383838 }
   [hidden] { display: none !important }
   label { display: block; margin: 10px 0 } input[type=checkbox] { width: 18px; height: 18px; vertical-align: middle }
+  svg { width: 26px; height: 26px; fill: currentColor; display: block; margin: auto }
   #mineStatus { color: #aaa }
   #editStatus { margin-top: 8px; color: #ffc46b }
   button:disabled { opacity: .5; cursor: default }
@@ -47,7 +48,7 @@
     <div class="row" id="account" hidden><button id="login">Kirjaudu Googlella</button></div>
     <div id="own" hidden>
       <h2>Omat soittolistat</h2>
-      <div class="row"><input id="mine" type="search" aria-label="Hae omista listoista" placeholder="Hae omista listoista (lista, kappale tai artisti)"></div>
+      <div class="row" id="mineRow"><input id="mine" type="search" aria-label="Hae omista listoista" placeholder="Hae omista listoista (lista, kappale tai artisti)"></div>
       <label><input id="shuffle" type="checkbox"> Soita listat sekoitettuna</label>
       <div id="mineStatus" role="status"></div>
       <ul id="lists"></ul>
@@ -69,16 +70,18 @@
   </section>
   <aside>
     <div id="video"><div id="player"></div></div>
-    <div class="row">
-      <button id="prev">Edellinen</button><button id="toggle">Soita</button><button id="next">Seuraava</button>
+    <div class="row" id="controls" hidden>
+      <button id="prev" title="Edellinen" aria-label="Edellinen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg></button>
+      <button id="toggle" title="Soita" aria-label="Soita"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg></button>
+      <button id="next" title="Seuraava" aria-label="Seuraava"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg></button>
     </div>
     <div id="edit" hidden>
-      <div class="row"><button id="unlist"></button></div>
+      <div class="row" id="unlistRow"><button id="unlist"></button></div>
       <div class="row"><select id="addTo" aria-label="Soittolista, jolle soiva kappale lisätään"></select><button id="add">Lisää</button></div>
-      <div id="editStatus" role="status"></div>
     </div>
-    <h2>Jono</h2>
-    <div class="row"><button id="mix">Sekoita jono</button><button id="clear">Tyhjennä jono</button></div>
+    <div id="editStatus" role="status"></div>
+    <h2 id="queueTitle" hidden>Jono</h2>
+    <div class="row" id="queueTools" hidden><button id="mix" title="Sekoita jono" aria-label="Sekoita jono"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z"/></svg></button><button id="clear">Tyhjennä jono</button></div>
     <ul id="queue"></ul>
   </aside>
 </main>
@@ -224,6 +227,7 @@ $('keyform').onsubmit = (e) => {
   localStorage.apiKey = $('key').value.trim();
   $('key').value = '';
   $('settings').open = false;
+  setupLogin();
   status('Avain tallennettu.');
 };
 function shuffle(a) {
@@ -288,9 +292,15 @@ async function buildIndex() {
   indexNote = failed ? ` (${failed} listaa ei voitu lukea)` : '';
 }
 async function drawMine() {
+  // Ilman kirjautumista toimivat vain jo muistiin luetut listat.
+  const usable = lists.filter((l) => signedIn() || tracks.has(l.id));
+  const searchable = signedIn() || index || lists.every((l) => tracks.has(l.id));
+  $('own').hidden = !usable.length;
+  $('mineRow').hidden = !searchable;
+  if (!searchable) $('mine').value = '';
   const words = norm($('mine').value).split(/\s+/).filter(Boolean);
   const match = (key) => words.every((w) => key.includes(w));
-  $('lists').replaceChildren(...lists.filter((l) => match(norm(l.title))).map((l) => row(l, () => playList(l.id), '')));
+  $('lists').replaceChildren(...usable.filter((l) => match(norm(l.title))).map((l) => row(l, () => playList(l.id), '')));
   $('hits').replaceChildren();
   $('mineStatus').textContent = '';
   if (words.join('').length < 2) return;
@@ -314,9 +324,19 @@ let busy = false;
 const listOf = (t) => t?.item && lists.find((l) => l.id === t.list);
 function drawEdit() {
   const t = queue[now], from = listOf(t);
-  $('edit').hidden = !lists.length || !t;
-  $('unlist').textContent = from ? `Poista soiva listalta ${from.title}` : 'Soiva ei ole omalta listalta';
-  $('unlist').disabled = busy || !from;
+  // Näytetään vain napit, joilla voi juuri nyt tehdä jotain.
+  $('controls').hidden = !ready || !queue.length;
+  // Paikka säilyy, jotta soittonappi ei hypi.
+  $('prev').style.visibility = now > 0 ? '' : 'hidden';
+  $('next').style.visibility = now < queue.length - 1 ? '' : 'hidden';
+  $('queueTitle').hidden = $('queueTools').hidden = !queue.length;
+  $('mix').hidden = queue.length - now - 1 < 2;
+  $('edit').hidden = !signedIn() || !lists.length || !t;
+  if (!signedIn()) $('editStatus').querySelector('button')?.remove(); // Kumoa vaatii kirjautumisen
+  $('unlistRow').hidden = !from;
+  if (from) $('unlist').textContent = `Poista soiva listalta ${from.title}`;
+  $('unlist').disabled = busy;
+  $('add').hidden = !$('addTo').value;
   $('add').disabled = busy;
 }
 function note(text, undo) {
@@ -354,6 +374,7 @@ async function addTo(t, l) {
   count(l, 1);
   return added;
 }
+$('addTo').onchange = drawEdit;
 $('add').onclick = () => {
   const t = queue[now], l = lists.find((x) => x.id === $('addTo').value);
   if (!t) return;
@@ -393,7 +414,6 @@ async function drawLists() {
     pageToken = data.nextPageToken;
   } while (pageToken);
   lists = found;
-  $('own').hidden = false;
   $('addTo').replaceChildren(new Option('Lisää soiva listalle…', ''), ...lists.map((l) => new Option(l.title, l.id)));
   drawEdit();
   drawMine();
@@ -404,6 +424,9 @@ function setupLogin() { // nappi näkyy vain, kun kirjautumista tarvitaan
   $('account').hidden = !localStorage.clientId || signedIn();
   clearTimeout(loginTimer);
   if (signedIn()) loginTimer = setTimeout(setupLogin, tokenEnds - Date.now() + 1000);
+  $('q').placeholder = signedIn() || localStorage.apiKey ? 'Hae musiikkia tai liitä YouTube-linkki' : 'Liitä YouTube-linkki';
+  drawEdit();
+  drawMine();
 }
 // Kirjautuminen siirtymällä Googlen sivulle ja takaisin, ilman Googlen skriptiä.
 $('login').onclick = () => {
@@ -490,9 +513,12 @@ window.onYouTubeIframeAPIReady = () => {
     width: 340, height: 200, // pieni soitin = matala kuvanlaatu = vähemmän kuormaa
     playerVars: { playsinline: 1, rel: 0, origin: location.origin },
     events: {
-      onReady() { ready = true; if (pending) play(now); },
+      onReady() { ready = true; drawEdit(); if (pending) play(now); },
       onStateChange({ data }) {
-        $('toggle').textContent = data === 1 || data === 3 ? 'Tauko' : 'Soita';
+        const on = data === 1 || data === 3;
+        $('toggle').querySelector('path').setAttribute('d', on ? 'M6 19h4V5H6v14zm8-14v14h4V5h-4z' : 'M8 5v14l11-7z');
+        $('toggle').title = on ? 'Tauko' : 'Soita';
+        $('toggle').setAttribute('aria-label', $('toggle').title);
         if (data === 0) play(now + 1);
         const t = queue[now], info = data === 1 && player.getVideoData?.();
         if (t && info && info.video_id === t.id && info.title && t.title === 'Linkki ' + t.id) {
